@@ -1993,9 +1993,10 @@
           sim: STATE.sim, refleksi: STATE.refleksi, student: STATE.student,
           timerDuration: STATE.timer.duration,
           quizList: STATE.quizList, quizIndex: STATE.quizIndex,
-          quizSelection: STATE.quizSelection, quizSubmitted: STATE.quizSubmitted
+          quizSelection: STATE.quizSelection, quizSubmitted: STATE.quizSubmitted,
+          loggedIn: !!STATE.loggedIn, tm: STATE.tm || 0
         };
-        const empty = !snap.visitedSlides.length && !snap.quizList.length && !snap.student.nama && snap.refleksi.every((x) => !x);
+        const empty = !snap.visitedSlides.length && !snap.quizList.length && !snap.student.nama && !snap.loggedIn && snap.refleksi.every((x) => !x);
         if (empty) return;
         localStorage.setItem(SAVE_KEY, JSON.stringify(snap));
       } catch (e) { /* penyimpanan tidak tersedia: abaikan */ }
@@ -2017,6 +2018,9 @@
         STATE.quizIndex = d.quizIndex || 0;
         STATE.quizSelection = d.quizSelection || {};
         STATE.quizSubmitted = d.quizSubmitted || {};
+        STATE.slideIndex = Math.max(0, Math.min(CONTENT.slides.length - 1, d.slideIndex || 0));
+        STATE.tm = +d.tm || 0;
+        STATE.loggedIn = !!d.loggedIn && !!(STATE.student.nama || "").trim() && !!(STATE.student.kelompok || "").trim();
         return true;
       } catch (e) { return false; }
     }
@@ -2026,6 +2030,7 @@
       STATE.classifyAnswers = {}; STATE.refleksi = ["", "", ""];
       STATE.student = { nama: "", kelompok: "", kelas: "XII", kode: "" };
       STATE.quizList = []; STATE.quizIndex = 0; STATE.quizSelection = {}; STATE.quizSubmitted = {};
+      STATE.loggedIn = false; STATE.tm = 0; STATE.slideIndex = 0; LASTSIG = ""; RSIG = "";
     }
 
     function levelBreakdown() {
@@ -2116,12 +2121,12 @@
       const R = (JW.roster || []).filter((x) => x && x.n && x.k), hasR = R.length > 0;
       if (!(jwOn() || (fresh && JW.sekali) || hasR)) return true;
       const n = (STATE.student.nama || "").trim(), k = (STATE.student.kelompok || "").trim(), kode = (STATE.student.kode || "").trim();
-      if (!n || !k) { alert(hasR ? "Pilih kelas dan namamu di slide Refleksi terlebih dahulu." : "Isi nama dan kelas/kelompok di slide Refleksi terlebih dahulu."); return false; }
+      if (!n || !k) { alert(hasR ? "Pilih kelas dan namamu di halaman Cover terlebih dahulu." : "Isi nama dan kelas/kelompok di halaman Cover terlebih dahulu."); return false; }
       let ent = null;
       if (hasR) {
         ent = R.find((x) => skey(x.n, x.k) === skey(n, k));
-        if (!ent) { alert("Namamu tidak ada dalam daftar kelas. Pilih ulang kelas dan nama di slide Refleksi."); return false; }
-        if (JW.pakaiKode && !kode) { alert("Isi kode siswa di slide Refleksi terlebih dahulu."); return false; }
+        if (!ent) { alert("Namamu tidak ada dalam daftar kelas. Keluar lalu masuk kembali dengan nama yang benar."); return false; }
+        if (JW.pakaiKode && !kode) { alert("Isi kode siswa di halaman Cover terlebih dahulu."); return false; }
         if (!GAS_ON() && ent.c && String(ent.c) !== kode) { alert("Kode siswa salah."); return false; }
       }
       if (jwOn()) { const r = jwStatus(k); if (!r.ok) { alert(r.msg); return false; } JWEND = r.end; }
@@ -2146,6 +2151,7 @@
       return true;
     }
     async function startAsesmen(forceReset) {
+      if (!STATE.loggedIn && !STATE.presenter) { renderCover(); showToast("Masuk dulu dengan nama dan kelasmu."); return; }
       if (!DASH.auth) {
         const ok = await jwGateAsesmen(!!forceReset || STATE.quizList.length === 0);
         if (!ok) return;
@@ -2236,6 +2242,7 @@
           if (r) { const key = skey(r.n, r.k); db[key] = mergeRec(db[key], r); }
         });
         Object.keys(db).forEach((k) => { if (pc[k] != null) db[k].pa = Math.max(db[k].pa || 0, pc[k]); });
+        try { const ja = await gasPost({ action: "getAktivitas", pin: DASH.pin }); aktApply(db, ja.rows); } catch (e) { /* server lama: abaikan */ }
         dbSet(db); await jwFetch(); jwReset(); dashRefresh();
         setC("☁️ Tersinkron: " + n + " hasil dimuat dari Google Sheets • " + fdt(Date.now()));
       } catch (e) {
@@ -2453,7 +2460,8 @@
         rf: STATE.refleksi.filter((x) => String(x || "").trim()).length,
         rt: [0, 1, 2].map((i) => String(STATE.refleksi[i] || "").slice(0, 600)),
         dn: ans === total && total > 0 ? 1 : 0, an: ans, bn: benar, tt: total,
-        sk: Math.round((benar / total) * 100), lv: lv, j: j, ts: Date.now()
+        sk: Math.round((benar / total) * 100), lv: lv, j: j, ts: Date.now(),
+        sv: Array.from(STATE.visitedSlides), sl: STATE.slideIndex || 0, tm: STATE.tm || 0, ls: Date.now()
       };
     }
     function cleanRec(r) {
@@ -2462,9 +2470,11 @@
       const j = {}, lv = {};
       if (r.j && typeof r.j === "object") Object.keys(r.j).slice(0, 100).forEach((id) => { if (r.j[id] === 0 || r.j[id] === 1) j[String(id).slice(0, 20)] = r.j[id]; });
       if (r.lv && typeof r.lv === "object") Object.keys(r.lv).slice(0, 10).forEach((L) => { const a = r.lv[L]; if (Array.isArray(a)) lv[String(L).slice(0, 6)] = [num(a[0], 99), num(a[1], 99)]; });
-      return { n: r.n.trim().slice(0, 80), k: r.k.trim().slice(0, 30), bl: num(r.bl, 100), rf: num(r.rf, 3), dn: r.dn ? 1 : 0,
+      const sv = (Array.isArray(r.sv) ? r.sv : []).map(Number).filter((x) => Number.isInteger(x) && x >= 0 && x < CONTENT.slides.length).slice(0, 50);
+      return { n: r.n.trim().slice(0, 80), k: r.k.trim().slice(0, 30), bl: Math.max(num(r.bl, 100), Math.round((sv.length / CONTENT.slides.length) * 100)), rf: num(r.rf, 3), dn: r.dn ? 1 : 0,
         an: num(r.an, 99), bn: num(r.bn, 99), tt: num(r.tt, 99), sk: num(r.sk, 100), lv: lv, j: j, ts: +r.ts || Date.now(), pa: num(r.pa, 99),
-        rt: [0, 1, 2].map((i) => String((Array.isArray(r.rt) && r.rt[i]) || "").slice(0, 600)) };
+        rt: [0, 1, 2].map((i) => String((Array.isArray(r.rt) && r.rt[i]) || "").slice(0, 600)),
+        sv: sv, sl: num(r.sl, 99), tm: num(r.tm, 2592000), ls: Math.max(0, +r.ls || 0) };
     }
     function mergeRec(a, b) {
       if (!a) return b;
@@ -2476,13 +2486,16 @@
       r.n = b.n; r.k = b.k; r.bl = Math.max(a.bl, b.bl); r.rf = Math.max(a.rf, b.rf); r.ts = Math.max(a.ts, b.ts); r.pa = Math.max(a.pa || 0, b.pa || 0);
       r.rt = [0, 1, 2].map((i) => (b.rt && b.rt[i]) || (a.rt && a.rt[i]) || "");
       r.rf = r.rt.filter(Boolean).length || Math.max(a.rf || 0, b.rf || 0);
+      r.sv = Array.from(new Set([].concat(a.sv || [], b.sv || []))).sort((x, y) => x - y);
+      r.bl = Math.max(r.bl, Math.round((r.sv.length / CONTENT.slides.length) * 100));
+      r.sl = (b.ls || 0) >= (a.ls || 0) ? (b.sl || 0) : (a.sl || 0);
+      r.tm = Math.max(a.tm || 0, b.tm || 0); r.ls = Math.max(a.ls || 0, b.ls || 0);
       return r;
     }
     function saveRecord() {
       try {
         const n = (STATE.student.nama || "").trim(), k = (STATE.student.kelompok || "").trim();
-        if (!n || !k) return;
-        if (!STATE.visitedSlides.size && !Object.keys(STATE.quizSubmitted).length) return;
+        if (!n || !k || !STATE.loggedIn || STATE.presenter) return;
         const r = cleanRec(buildRecord()); if (!r) return;
         const db = dbGet(), key = skey(n, k);
         db[key] = mergeRec(db[key], r); dbSet(db);
@@ -2492,7 +2505,7 @@
       saveRecord();
       const n = (STATE.student.nama || "").trim(), k = (STATE.student.kelompok || "").trim();
       const r = n && k ? dbGet()[skey(n, k)] : null;
-      if (!r) { showToast("Isi nama dan kelas/kelompok di slide Refleksi dulu, ya."); return; }
+      if (!r) { showToast("Masuk dengan nama dan kelasmu di halaman Cover dulu, ya."); return; }
       dl("Data_MPI_Geometri_" + slug(n) + "_" + slug(k) + ".json", "application/json",
         JSON.stringify({ app: "mpi-barisan-geometri-man1-boalemo", v: 1, students: [r] }, null, 1));
       showToast("Data diunduh. Kirim file ini ke gurumu, ya. 📤");
@@ -2591,7 +2604,7 @@
         if (open) { renderModalGuru(); showToast("Dashboard Guru terkunci otomatis (tidak aktif 10 menit)."); }
       }, 600000);
     }
-    function guruReset() { clearTimeout(DASH.idleT); DASH.auth = false; DASH.pin = ""; DASH.pulled = false; }
+    function guruReset() { clearInterval(PN.t); clearTimeout(DASH.idleT); DASH.auth = false; DASH.pin = ""; DASH.pulled = false; }
     function guruKunci() { guruReset(); renderModalGuru(); }
     function ubahPin() {
       const p = window.prompt("Masukkan PIN baru (3–8 angka):");
@@ -2706,12 +2719,12 @@
       if (!(JW.roster || []).length) {
         return `<div class="grid-2" style="margin-bottom:10px;">
               <div class="form-group" style="margin-bottom:0;">
-                <label for="inpStudentName">Nama Siswa (untuk Cetak Portofolio)</label>
+                <label for="inpStudentName">Nama Lengkap Siswa</label>
                 <input type="text" id="inpStudentName" class="form-input" value="${esc(STATE.student.nama)}" placeholder="Contoh: Siti Rahmawati">
               </div>
               <div class="form-group" style="margin-bottom:0;">
-                <label for="inpStudentGroup">Nama Kelompok / Kelas</label>
-                <input type="text" id="inpStudentGroup" class="form-input" value="${esc(STATE.student.kelompok)}" placeholder="Contoh: Kelompok 2 / XII-A">
+                <label for="inpStudentGroup">Kelas</label>
+                <input type="text" id="inpStudentGroup" class="form-input" value="${esc(STATE.student.kelompok)}" placeholder="Contoh: XII-A">
               </div>
             </div>`;
       }
@@ -2763,11 +2776,168 @@
           <span style="font-size:0.9rem;">${esc(sl.judul || sl.title || "")} <span style="color:#64748b;">(soal ${by[i].map(esc).join(", ")})</span></span></div>`; }).join("")}
       </div>`;
     }
+
+    /* ---- masuk di awal, pelacakan akses belajar ---- */
+    const dur = (sec) => { sec = Math.round(sec || 0); if (sec < 60) return sec ? "<1 mnt" : "–"; const m = Math.round(sec / 60); return m < 60 ? m + " mnt" : Math.floor(m / 60) + " j " + (m % 60) + " mnt"; };
+    const ago = (t) => { if (!t) return "–"; const d = Date.now() - t; if (d < 60000) return "baru saja"; if (d < 3600000) return Math.floor(d / 60000) + " menit lalu"; if (d < 86400000) return Math.floor(d / 3600000) + " jam lalu"; return fdt(t); };
+    function identInfoHtml() {
+      return STATE.loggedIn
+        ? `<div class="info-box" style="margin-bottom:10px;">👤 <strong>${esc(STATE.student.nama)}</strong> <span style="color:#475569;">(${esc(STATE.student.kelompok)})</span><div style="font-size:0.85rem;color:#475569;">Nama ini tercetak di portofolio dan terlihat oleh gurumu.</div></div>`
+        : `<div class="info-box" style="margin-bottom:10px;">Mode presentasi guru: identitas siswa tidak dipakai.</div>`;
+    }
+    function coverEntryHtml() {
+      if (STATE.loggedIn) {
+        const resume = STATE.visitedSlides.size > 0, last = resume ? Math.max(0, Math.min(CONTENT.slides.length - 1, STATE.slideIndex || 0)) : 0;
+        return `<div class="info-box" style="margin-bottom:12px;"><strong style="color:#064e3b;">👋 Halo, ${esc(STATE.student.nama)}</strong> <span style="color:#475569;">(${esc(STATE.student.kelompok)})</span>
+            <div style="font-size:0.85rem;color:#475569;margin-top:4px;">Aktivitas belajarmu tercatat untuk gurumu. Bukan kamu? <button type="button" class="btn btn-soft" id="btnKeluar" style="min-height:32px;padding:2px 10px;font-size:0.8rem;">Keluar / ganti siswa</button></div></div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;">
+            <button type="button" class="btn btn-gold" id="btnStartModule" data-slide="${last}">${resume ? "▶ Lanjutkan Belajar (Slide " + (last + 1) + ")" : "🚀 Mulai Belajar (Slide 1)"}</button>
+            ${resume ? '<button type="button" class="btn btn-soft" id="btnStartOver">↺ Dari Slide 1</button>' : ""}
+            <button type="button" class="btn btn-soft" id="btnCoverTujuan">🎯 Lihat Tujuan Belajar</button>
+          </div>`;
+      }
+      return `<div class="info-box" style="margin-bottom:12px;"><strong style="color:#064e3b;">🔑 Masuk untuk memulai belajar</strong>
+          <div style="font-size:0.85rem;color:#475569;margin:2px 0 10px;">Isi identitasmu agar gurumu dapat memantau aktivitas belajarmu.</div>
+          ${identHtml()}
+          <button type="button" class="btn btn-gold" id="btnStartModule" style="margin-top:10px;">🚀 Masuk &amp; Mulai Belajar</button></div>
+        <div><button type="button" class="btn btn-soft" id="btnCoverTujuan">🎯 Lihat Tujuan Belajar</button></div>`;
+    }
+    function bindCover() {
+      const sb = document.getElementById("btnStartModule");
+      if (STATE.loggedIn) {
+        sb.addEventListener("click", () => goToSlide(Number(sb.dataset.slide) || 0));
+        const so = document.getElementById("btnStartOver"); if (so) so.addEventListener("click", () => goToSlide(0));
+        document.getElementById("btnKeluar").addEventListener("click", keluar);
+      } else {
+        bindIdent();
+        sb.addEventListener("click", masuk);
+      }
+    }
+    async function masuk() {
+      const n = (STATE.student.nama || "").trim(), k = (STATE.student.kelompok || "").trim(), kode = (STATE.student.kode || "").trim();
+      const R = (JW.roster || []).filter((x) => x && x.n && x.k);
+      if (R.length) {
+        if (!n || !k) { alert("Pilih kelas dan namamu terlebih dahulu."); return; }
+        const e = R.find((x) => skey(x.n, x.k) === skey(n, k));
+        if (!e) { alert("Namamu tidak ada dalam daftar kelas."); return; }
+        if (JW.pakaiKode && !kode) { alert("Isi kode siswa terlebih dahulu."); return; }
+        if (!GAS_ON() && e.c && String(e.c) !== kode) { alert("Kode siswa salah."); return; }
+      } else if (n.length < 3 || !k) { alert("Isi nama lengkap (minimal 3 huruf) dan kelas terlebih dahulu."); return; }
+      const sb = document.getElementById("btnStartModule"); if (sb) sb.disabled = true;
+      if (GAS_ON()) {
+        try { await gasPost({ action: "aktivitas", nama: n, kelas: k, kode: kode, sv: [], sl: 0, tm: 0 }, 12000); }
+        catch (e) {
+          if (/^KODE/.test(e.message)) { alert("Kode siswa salah."); if (sb) sb.disabled = false; return; }
+          if (/^SISWA/.test(e.message)) { alert("Namamu tidak ada dalam daftar kelas."); if (sb) sb.disabled = false; return; }
+        }
+      }
+      STATE.loggedIn = true; saveProgress();
+      goToSlide(0);
+    }
+    function keluar() {
+      if (!window.confirm("Keluar dari akun ini? Progres di perangkat ini akan dikosongkan (rekap gurumu tetap tersimpan).")) return;
+      resetProgress(); renderCover();
+    }
+    let AKT_T = 0;
+    async function aktivitasSync() {
+      if (!GAS_ON() || !STATE.loggedIn || STATE.presenter || document.hidden) return;
+      const n = (STATE.student.nama || "").trim(), k = (STATE.student.kelompok || "").trim(); if (!n || !k) return;
+      try { await gasPost({ action: "aktivitas", nama: n, kelas: k, kode: STATE.student.kode || "", sv: Array.from(STATE.visitedSlides).sort((a, b) => a - b), sl: STATE.slideIndex || 0, tm: STATE.tm || 0 }, 10000); }
+      catch (e) { /* diam: dicoba lagi pada detak berikutnya */ }
+    }
+    function aktivitasSoon() { clearTimeout(AKT_T); AKT_T = setTimeout(aktivitasSync, 8000); }
+    setInterval(() => { if (STATE.loggedIn && !STATE.presenter && !document.hidden) STATE.tm = (STATE.tm || 0) + 5; }, 5000);
+    setInterval(aktivitasSync, 45000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) aktivitasSync(); });
+
+    /* ---- Pantau Belajar (guru) ---- */
+    const PN = { t: 0 };
+    function pnStatus(r) {
+      const seen = r.ls || 0;
+      if (r.virt || (!seen && !(r.sv || []).length && !r.an)) return { t: "⚫ Belum masuk", o: 3 };
+      const age = Date.now() - (seen || r.ts || 0);
+      if (seen && age < 100000) return { t: "🟢 Sedang belajar", o: 0 };
+      if (seen && age < 600000) return { t: "🟡 Baru saja aktif", o: 1 };
+      return { t: "⚪ Tidak aktif", o: 2 };
+    }
+    function pnPanelHtml() {
+      return `
+        <div class="feature-card">
+          <h3 style="margin-bottom:6px;">📡 Pantau Akses Belajar</h3>
+          <div class="dash-kpi">
+            <div><span class="kl">🟢 Sedang belajar</span><span class="kv" id="pnOn">0</span><span class="ks">aktif dalam ±2 menit terakhir</span></div>
+            <div><span class="kl">✅ Sudah masuk</span><span class="kv" id="pnIn">0</span><span class="ks" id="pnInS"></span></div>
+            <div><span class="kl">⏳ Belum masuk</span><span class="kv" id="pnOut">0</span><span class="ks" id="pnOutS"></span></div>
+          </div>
+          <div class="dash-ctl">
+            <label>Kelas <select id="pnCls"></select></label>
+            <label>Urutkan <select id="pnSort"><option value="kelas">Kelas &amp; nama</option><option value="aktif">Terakhir aktif</option><option value="progres">Progres terendah</option></select></label>
+            <button type="button" class="btn btn-soft" id="btnPnRefresh">🔄 Muat ulang</button>
+          </div>
+          <div id="pnSt" style="font-size:0.82rem;color:#475569;min-height:1.2em;" role="status"></div>
+          <h4 style="margin:10px 0 4px;">Slide yang sudah dibuka siswa</h4>
+          <div id="pnCov" style="margin-bottom:10px;"></div>
+          <div class="table-wrap" style="max-height:340px;overflow:auto;"><table class="dash-tbl" id="pnTbl"></table></div>
+        </div>`;
+    }
+    function pnRender() {
+      const tb = $g("pnTbl"); if (!tb) return;
+      const sel = $g("pnCls"), seen = {};
+      allRecs().forEach((r) => { if (r && r.k) seen[normKey(r.k)] = r.k; });
+      sel.innerHTML = '<option value="">Semua</option>' + Object.keys(seen).sort((a, b) => a.localeCompare(b, "id", { numeric: true })).map((l) => `<option value="${esc(seen[l])}">${esc(seen[l])}</option>`).join("");
+      sel.value = DASH.cls; if (sel.value !== DASH.cls) { DASH.cls = ""; sel.value = ""; }
+      $g("pnSort").value = PN.sort || "kelas";
+      const S = allRecs().filter((r) => !DASH.cls || normKey(r.k) === normKey(DASH.cls)).map((r) => ({ r: r, st: pnStatus(r) }));
+      const on = S.filter((x) => x.st.o === 0).length, inn = S.filter((x) => x.st.o < 3).length, out = S.length - inn;
+      $g("pnOn").textContent = on; $g("pnIn").textContent = inn; $g("pnOut").textContent = out;
+      $g("pnInS").textContent = "dari " + S.length + " siswa"; $g("pnOutS").textContent = out ? S.filter((x) => x.st.o === 3).slice(0, 3).map((x) => x.r.n.split(" ")[0]).join(", ") + (out > 3 ? ", …" : "") : "semua sudah masuk";
+      $g("pnCov").innerHTML = CONTENT.slides.map((sl, i) => {
+        const n = S.filter((x) => (x.r.sv || []).includes(i)).length, p = inn ? Math.round((n / inn) * 100) : 0;
+        return `<div style="display:flex;align-items:center;gap:8px;margin:3px 0;font-size:0.84rem;"><span style="flex:1;min-width:0;">Slide ${i + 1} • ${esc(sl.judul || sl.title || "")}</span>
+          <span style="width:110px;background:#e2e8f0;border-radius:6px;height:8px;flex:none;"><i style="display:block;height:8px;border-radius:6px;background:${p < 50 ? "#f59e0b" : "#047857"};width:${p}%"></i></span><span style="width:64px;text-align:right;flex:none;">${n}/${inn}${p < 50 && inn ? " ⚠️" : ""}</span></div>`;
+      }).join("");
+      typesetMath($g("pnCov"));
+      const srt = PN.sort || "kelas";
+      S.sort((a, b) => srt === "aktif" ? (b.r.ls || 0) - (a.r.ls || 0) || a.st.o - b.st.o
+        : srt === "progres" ? (a.r.bl || 0) - (b.r.bl || 0) || a.r.n.localeCompare(b.r.n, "id")
+        : a.r.k.localeCompare(b.r.k, "id", { numeric: true }) || a.r.n.localeCompare(b.r.n, "id"));
+      const bar = (p) => `<div style="min-width:70px;">${p}%<i style="display:block;height:6px;border-radius:4px;background:var(--emerald-700);margin-top:3px;width:${p}%"></i></div>`;
+      let h = "<tr><th>No</th><th>Nama</th><th>Kelas</th><th>Status</th><th>Slide Terakhir</th><th>Progres</th><th>Durasi</th><th>Terakhir Aktif</th></tr>";
+      if (!S.length) h += '<tr><td colspan="8" style="padding:14px;color:#475569;">Belum ada siswa. Isi Daftar Siswa atau tunggu siswa masuk.</td></tr>';
+      S.forEach((x, i) => {
+        const r = x.r;
+        h += `<tr><td>${i + 1}</td><td>${esc(r.n)}</td><td>${esc(r.k)}</td><td>${x.st.t}</td><td>${(r.sv || []).length ? "Slide " + ((r.sl || 0) + 1) : "–"}</td><td>${bar(r.bl || 0)}</td><td>${dur(r.tm)}</td><td>${ago(r.ls || r.ts)}</td></tr>`;
+      });
+      tb.innerHTML = h;
+    }
+    function aktApply(db, rows) {
+      const T = CONTENT.asesmen.length;
+      (rows || []).forEach((x) => {
+        const r = cleanRec({ n: x.nama, k: x.kelas, bl: 0, rf: 0, dn: 0, an: 0, bn: 0, tt: T, sk: 0, lv: {}, j: {}, ts: +x.ts || Date.now(), sv: x.sv, sl: x.sl, tm: x.tm, ls: +x.ts || 0 });
+        if (r) { const key = skey(r.n, r.k); db[key] = mergeRec(db[key], r); }
+      });
+    }
+    async function pnPull() {
+      const st = $g("pnSt");
+      if (!GAS_ON()) { pnRender(); if (st) st.textContent = "ℹ️ Mode lokal: hanya aktivitas di perangkat ini dan data yang diimpor. Isi GAS_URL untuk memantau semua siswa."; return; }
+      try {
+        const j = await gasGuru({ action: "getAktivitas" }), db = dbGet();
+        aktApply(db, j.rows); dbSet(db); pnRender();
+        if (st) st.textContent = "Diperbarui " + new Date().toLocaleTimeString("id-ID") + " • otomatis tiap 30 detik selama tab ini terbuka";
+      } catch (e) { pnRender(); if (st) st.textContent = "⚠️ Gagal memuat aktivitas: " + e.message + (/tidak dikenal/i.test(e.message) ? " (perbarui Code.gs lalu terapkan versi baru)" : ""); }
+    }
+    function pnBind() {
+      $g("pnCls").addEventListener("change", (e) => { DASH.cls = e.target.value; pnRender(); });
+      $g("pnSort").addEventListener("change", (e) => { PN.sort = e.target.value; pnRender(); });
+      $g("btnPnRefresh").addEventListener("click", pnPull);
+      pnRender(); pnPull();
+      clearInterval(PN.t); PN.t = setInterval(() => { if (!document.hidden) pnPull(); }, 30000);
+    }
     function allRecs() {
       const out = Object.values(dbGet()).filter((r) => r && r.n), have = {};
       out.forEach((r) => { have[skey(r.n, r.k)] = 1; });
       ((typeof JW !== "undefined" && JW.roster) || []).forEach((x) => {
-        if (x && x.n && x.k && !have[skey(x.n, x.k)]) out.push({ n: x.n, k: x.k, bl: 0, rf: 0, dn: 0, an: 0, bn: 0, tt: CONTENT.asesmen.length, sk: 0, lv: {}, j: {}, ts: 0, pa: 0, rt: ["", "", ""], virt: 1 });
+        if (x && x.n && x.k && !have[skey(x.n, x.k)]) out.push({ n: x.n, k: x.k, bl: 0, rf: 0, dn: 0, an: 0, bn: 0, tt: CONTENT.asesmen.length, sk: 0, lv: {}, j: {}, ts: 0, pa: 0, rt: ["", "", ""], sv: [], sl: 0, tm: 0, ls: 0, virt: 1 });
       });
       return out;
     }
@@ -2834,8 +3004,8 @@
       const L = dashList(), kk = kktpGet();
       if (!L.length) { alert("Belum ada data untuk diekspor."); return; }
       const ids = CONTENT.asesmen.map((q) => q.id);
-      const H = ["No", "Nama", "Kelas/Kelompok", "Belajar (%)", "Refleksi terisi (dari 3)", "Soal dijawab", "Benar", "Total soal", "Percobaan", "Nilai Asesmen", "Status (KKTP " + kk + ")", "Terakhir Aktif"].concat(ids).concat(["Refleksi 1", "Refleksi 2", "Refleksi 3"]);
-      const rows = L.map((r, i) => [i + 1, r.n, r.k, r.bl, r.rf, r.an, r.bn, r.tt, r.pa || "", r.an ? r.sk : "", dashStatus(r, kk).replace(/^[^A-Za-z]+/, ""), r.ts ? fdt(r.ts) : ""]
+      const H = ["No", "Nama", "Kelas/Kelompok", "Belajar (%)", "Refleksi terisi (dari 3)", "Soal dijawab", "Benar", "Total soal", "Percobaan", "Durasi Belajar (menit)", "Nilai Asesmen", "Status (KKTP " + kk + ")", "Terakhir Aktif"].concat(ids).concat(["Refleksi 1", "Refleksi 2", "Refleksi 3"]);
+      const rows = L.map((r, i) => [i + 1, r.n, r.k, r.bl, r.rf, r.an, r.bn, r.tt, r.pa || "", r.tm ? Math.round(r.tm / 60) : "", r.an ? r.sk : "", dashStatus(r, kk).replace(/^[^A-Za-z]+/, ""), r.ts ? fdt(r.ts) : ""]
         .concat(ids.map((id) => (r.j && (r.j[id] === 0 || r.j[id] === 1) ? r.j[id] : ""))).concat(r.rt || ["", "", ""]));
       const txt = "\ufeffsep=;\r\n" + [H].concat(rows).map((r) => r.map(csvCell).join(";")).join("\r\n");
       dl("Rekap_Nilai_MPI_Geometri_" + (DASH.cls ? slug(DASH.cls) : "Semua") + "_" + new Date().toISOString().slice(0, 10) + ".csv", "text/csv;charset=utf-8", txt);
@@ -3128,6 +3298,7 @@
     }
 
     function renderModalGuru() {
+      clearInterval(PN.t);
       if (!DASH.auth) {
         DOM.modalGuruBody.innerHTML = dashPanelHtml();
         bindDash();
@@ -3135,7 +3306,7 @@
         return;
       }
       guruTouch();
-      const TABS = [["rekap", "📊 Rekap Kelas"], ["siswa", "👥 Daftar Siswa"], ["jadwal", "⏱ Jadwal"], ["wali", "📨 Laporan Wali Kelas"],
+      const TABS = [["rekap", "📊 Rekap Kelas"], ["pantau", "📡 Pantau Belajar"], ["siswa", "👥 Daftar Siswa"], ["jadwal", "⏱ Jadwal"], ["wali", "📨 Laporan Wali Kelas"],
         ["navigasi", "🗺️ Navigasi &amp; Kelas"], ["kunci", "🔑 Kisi-Kisi &amp; Kunci"], ["profil", "👤 Pengembang &amp; Foto"]];
       if (!TABS.some((t) => t[0] === STATE.teacherTab)) STATE.teacherTab = "rekap";
       const tab = STATE.teacherTab;
@@ -3220,6 +3391,8 @@
         `;
       } else if (tab === "rekap") {
         panelHtml = dashPanelHtml();
+      } else if (tab === "pantau") {
+        panelHtml = pnPanelHtml();
       } else if (tab === "siswa") {
         panelHtml = rsPanelHtml();
       } else if (tab === "jadwal") {
@@ -3276,6 +3449,7 @@
       document.getElementById("btnDashPin").addEventListener("click", ubahPin);
       if (!DASH.pulled) { DASH.pulled = true; cloudPull(true); }
       if (tab === "rekap") bindDash();
+      if (tab === "pantau") pnBind();
       if (tab === "siswa") rsBind();
       if (tab === "jadwal") { jwBind(); jwReset(); jwFill(); }
       if (tab === "wali") { wkBind(); wkRender(); }
@@ -3284,6 +3458,7 @@
         DOM.modalGuruBody.querySelectorAll("[data-jump-slide]").forEach((btn) => {
           btn.addEventListener("click", () => {
             closeModalGuru();
+            STATE.presenter = true;
             goToSlide(Number(btn.getAttribute("data-jump-slide")));
           });
         });
@@ -3291,6 +3466,7 @@
           btn.addEventListener("click", () => {
             const v = btn.getAttribute("data-jump-view");
             closeModalGuru();
+            STATE.presenter = true;
             if (v === "cover") goToCover();
             else if (v === "asesmen") startAsesmenCore(false);
             else if (v === "penutup") goToPenutup();
@@ -3368,6 +3544,8 @@
        ========================================================================= */
     function renderCover() {
       STATE.view = "cover";
+      STATE.presenter = false;
+      STATE.coverRoster = (JW.roster || []).length > 0;
       updateChrome();
 
       const dev = CONTENT.pengembang;
@@ -3392,10 +3570,7 @@
                 </div>
               </div>
 
-              <div style="display:flex;flex-wrap:wrap;gap:10px;">
-                <button type="button" class="btn btn-gold" id="btnStartModule">🚀 Mulai Belajar (Slide 1)</button>
-                <button type="button" class="btn btn-soft" id="btnCoverTujuan">🎯 Lihat Tujuan Belajar</button>
-              </div>
+              ${coverEntryHtml()}
             </div>
 
             <div class="cover-svg-box" aria-label="Ilustrasi SVG Pertumbuhan Eksponensial Pesisir Boalemo">
@@ -3438,7 +3613,7 @@
         </section>
       `;
 
-      document.getElementById("btnStartModule").addEventListener("click", () => goToSlide(0));
+      bindCover();
       document.getElementById("btnCoverTujuan").addEventListener("click", openModalTujuan);
     }
 
@@ -3446,9 +3621,11 @@
        RENDER 10 SLIDE MATERI & AKTIVITAS
        ========================================================================= */
     function renderSlide(idx) {
+      if (!STATE.loggedIn && !STATE.presenter) { renderCover(); showToast("Masuk dulu dengan nama dan kelasmu untuk mulai belajar."); return; }
       STATE.view = "slide";
       STATE.slideIndex = idx;
       STATE.visitedSlides.add(idx);
+      aktivitasSoon();
       updateChrome();
 
       const s = CONTENT.slides[idx];
@@ -3736,7 +3913,7 @@
           </div>
           <div class="feature-card" style="margin-top:16px;">
             <h3 style="margin-bottom:10px;">📝 Refleksi Individu (LKPD Bagian C)</h3>
-            ${identHtml()}
+            ${identInfoHtml()}
             ${refHtml}
             <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;">
               <button type="button" class="btn btn-soft" id="btnSaveRefleksi">💾 Simpan Refleksi</button>
@@ -3818,7 +3995,6 @@
           });
         });
       } else if (s.tipe === "rangkuman") {
-        bindIdent();
         DOM.stage.querySelectorAll("[data-refidx]").forEach((ta) => {
           ta.addEventListener("input", () => {
             STATE.refleksi[Number(ta.getAttribute("data-refidx"))] = ta.value;
@@ -4200,7 +4376,7 @@
           <div class="info-box" style="text-align:left;margin-bottom:16px;">
             <strong>📊 Ketepatan per Level Kognitif:</strong>
             <span style="font-size:0.92rem;">${levelBreakdown().map((x) => `${esc(x.level)}: ${x.benar}/${x.total}`).join(" • ")}</span>
-            ${(!(STATE.student.nama || "").trim() || !(STATE.student.kelompok || "").trim()) ? '<div style="margin-top:6px;font-size:0.88rem;color:var(--gold-600);">⚠️ Isi nama &amp; kelas/kelompok di slide Refleksi agar hasilmu tercatat di Dashboard Guru.</div>' : ""}
+            ${(!(STATE.student.nama || "").trim() || !(STATE.student.kelompok || "").trim()) ? '<div style="margin-top:6px;font-size:0.88rem;color:var(--gold-600);">⚠️ Masuk dengan nama &amp; kelasmu di halaman Cover agar hasilmu tercatat di Dashboard Guru.</div>' : ""}
           </div>
 
           ${remedialHtml()}
@@ -4341,7 +4517,7 @@
       showToast("Progres sebelumnya dipulihkan. Guru dapat memilih “Mulai Sesi Baru” di Dashboard Guru (tab Navigasi &amp; Kelas).");
     }
     loadProfil();
-    jwFetch();
+    jwFetch().then(() => { if (STATE.view === "cover" && !STATE.loggedIn && ((JW.roster || []).length > 0) !== !!STATE.coverRoster) renderCover(); });
     renderCover();
     setInterval(saveProgress, 3000);
     window.addEventListener("pagehide", saveProgress);
